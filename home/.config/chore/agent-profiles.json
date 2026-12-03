@@ -10,5 +10,9 @@
   "default": {
     "type": "codex",
     "directory": "~/.codex"
+  },
+  "openrouter": {
+    "type": "opencode",
+    "directory": "~/.local/share/opencode"
   }
 }
