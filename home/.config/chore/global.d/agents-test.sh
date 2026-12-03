@@ -75,4 +75,64 @@ check override-refused "$(printf '%s' "$fixture" | override OVERRIDE=claude-nope
 check flexible-alone "$(printf '%s' "$fixture" | override FLEXIBLE=true 2>/dev/null; echo "exit $?")" "exit 1"
 check override-old-file "$(printf '{"override": "claude-work"}' > "$dir/override.json"
   printf '%s' "$fixture" | override)" '{"override":"claude-work","flexible":false}'
+
+# 16-21. OpenCode pays from a balance: it is usable while there is money, listed after the
+#        accounts with windows, and taken by next only when asked for.
+paid=$(printf '%s' "$fixture" | jq '.opencode.openrouter = {name: "opencode-openrouter", config_dir: "o", email: null,
+  usd: {balance: 12.5, today: 0, week: 0.01}}')
+spent=$(printf '%s' "$paid" | jq 'del(.claude.work) | .claude.personal.seven_day.remaining_percentage = 0')
+check money-last "$(printf '%s' "$paid" | score | jq -r '.[-1] | [.account, .usable, .usd.balance, .score // "-", .warning] | join(" | ")')" \
+  "opencode-openrouter | true | 12.5 | - | no warning"
+check money-gone "$(printf '%s' "$paid" | jq '.opencode.openrouter.usd.balance = 0' | score |
+  jq -r '.[] | select(.type == "opencode") | [.usable, .warning] | join(" | ")')" "false | no money left"
+check money-not-unasked "$(printf '%s' "$spent" | pick '' | jq -r '.account // .warning')" \
+  "every account is out of quota; claude-personal is back: out of quota until its reset"
+check money-by-type "$(printf '%s' "$paid" | score | "$CHORE_EXE" global:agents:pick WANT=opencode | jq -r .account)" opencode-openrouter
+check money-by-override "$(printf '%s' "$spent" | pick opencode-openrouter | jq -r .account)" opencode-openrouter
+check money-type-gone "$(printf '%s' "$paid" | jq '.opencode.openrouter.usd.balance = 0' | score |
+  "$CHORE_EXE" global:agents:pick WANT=opencode | jq -r .warning)" "no money left"
+
+# 22-25. opencode-usage, with a curl that answers from here: the balance, a key limit under
+#        it, a machine without that login, and a refused request. The key stays out of the output.
+mkdir "$dir/bin"
+cat > "$dir/bin/curl" <<'FAKE'
+#!/bin/sh
+grep -q 'Bearer test-key' || exit 9
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out=$2; shift ;; http*) url=$1 ;; esac
+  shift
+done
+case "$url" in
+  */credits) printf '%s' "${FAKE_CREDITS:-"{}"}" > "$out" ;;
+  *) printf '%s' "${FAKE_KEY:-"{}"}" > "$out" ;;
+esac
+printf '%s' "${FAKE_STATUS:-200}"
+FAKE
+chmod +x "$dir/bin/curl"
+export FAKE_CREDITS='{"data": {"total_credits": 50, "total_usage": 37.504}}'
+opencode() {  # <case> <auth.json>: its own directory, because answers are cached for each
+  mkdir "$dir/$1" && printf '%s' "$2" > "$dir/$1/auth.json"
+  PATH="$dir/bin:$PATH" "$CHORE_EXE" global:agents:opencode-usage "$dir/$1" 2>/dev/null
+}
+login='{"openrouter": {"type": "api", "key": "test-key"}}'
+check opencode-balance "$(FAKE_KEY='{"data": {"usage_daily": 0.123, "usage_weekly": 3.2, "limit_remaining": null}}' opencode balance "$login" | jq -c .usd)" \
+  '{"balance":12.5,"today":0.12,"week":3.2}'
+check opencode-key-limit "$(FAKE_KEY='{"data": {"limit_remaining": 2.5}}' opencode limit "$login" | jq -c .usd)" '{"balance":2.5}'
+check opencode-other-login "$(opencode other '{"requesty": {"key": "x"}}' | jq -r '.error.message | sub(" in .*"; "")')" "no OpenRouter login"
+check opencode-refused "$(FAKE_STATUS=401 opencode refused "$login" | jq -r '[.error.message, (tostring | test("test-key"))] | join(" | ")')" \
+  "usage request failed: HTTP 401 | false"
+
+# 26-28. The whole way, in a config of its own with one OpenCode profile: limit shows the dollars,
+#        says since when they are old after a refused request, and leaves out a machine without a login.
+mkdir -p "$dir/config/chore" && cp -r "$(dirname "$0")" "$dir/config/chore/global.d"
+whole() {  # <case> <auth.json>: its own login and last good answers
+  mkdir -p "$dir/$1"; [ -z "$2" ] || printf '%s' "$2" > "$dir/$1/auth.json"
+  jq -n --arg d "$dir/$1" '{o: {type: "opencode", directory: $d}}' > "$dir/config/chore/agent-profiles.json"
+  PATH="$dir/bin:$PATH" MISE_CONFIG_DIR="${MISE_CONFIG_DIR:-$HOME/.config/mise}" XDG_CONFIG_HOME="$dir/config" XDG_CACHE_HOME="$dir/$1/cache" \
+    "$CHORE_EXE" global:agents:limit 2>/dev/null
+}
+check limit-dollars "$(FAKE_KEY='{"data": {"usage_daily": 0}}' whole whole "$login" | jq -c .)" '{"opencode-o":{"usd":{"balance":12.5,"today":0}}}'
+mkdir -p "$dir/old/cache/chore" && printf '{"opencode": {"o": {"name": "opencode-o", "usd": {"balance": 9}, "checked_at": 1}}}' > "$dir/old/cache/chore/agents-last-good.json"
+check limit-old "$(FAKE_STATUS=500 whole old "$login" | jq -c .)" '{"opencode-o":{"usd":{"balance":9},"stale_since":1}}'
+check limit-no-login "$(whole none '' | jq -c .)" '{}'
 exit $fail

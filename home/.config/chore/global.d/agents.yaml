@@ -6,6 +6,8 @@
 #                               quota, from now on; add --flexible to take it only while
 #                               it has quota; --remove-override: back to the fair pick)
 #   chore global:agents:test    check the scoring and the pick against fixed quota fixtures
+# Claude and Codex have usage windows. OpenCode pays from an OpenRouter balance: it is shown in
+# dollars and is never picked by next unless asked for, because it costs money.
 # Profiles live in ../agent-profiles.json. Requires curl, jq and standard shell tools.
 name: agents
 chore_min_version: 0.18.0   # cache: on the usage endpoints
@@ -23,6 +25,9 @@ tasks:
   # - usable: false only when the lookup failed or a window it has is at 0%;
   # - back_at: when an account out of quota can be used again;
   # - warning: why it is not usable, with when it is back, or that its numbers are stale.
+  # An opencode account has usd {balance, today, week} instead of windows: usable while
+  # there is money left, and without a score, so it is listed after the ones with windows.
+  # It is left out on a machine where OpenCode is not logged in (no auth.json).
   # Sorted usable first, then by score, then by seven_day.
   #
   # The usage APIs answer HTTP 429 when asked too often, so each account's answer is
@@ -54,6 +59,7 @@ tasks:
           accounts='{}'
           while IFS="$(printf '\t')" read -r type profile dir; do
             [ -n "$type" ] || continue
+            [ "$type" != opencode ] || [ -f "$dir/auth.json" ] || continue
             account=$("$CHORE_EXE" global:agents:account "$type" "$profile" "$dir") || exit 1
             accounts=$(printf '%s' "$accounts" | jq --arg t "$type" --arg p "$profile" --argjson a "$account" \
               '.[$t][$p] = $a') || exit 1
@@ -129,12 +135,15 @@ tasks:
                   email: $v.email,
                   five_hour: $five,
                   seven_day: $week,
+                  usd: $v.usd,
                   score: ($windows | map(.pace) | min),
-                  usable: ($v.error == null and ($windows | length) > 0 and ($spent | length) == 0),
+                  usable: ($v.error == null and (if $v.usd then $v.usd.balance > 0
+                                                 else ($windows | length) > 0 and ($spent | length) == 0 end)),
                   back_at: ($spent | map(.reset_at // empty) | max),
                   warning: (if $v.error then "lookup failed: \($v.error.message // "unknown")"
                             elif $v.stale then
                               "last lookup failed (\($v.stale.error)); numbers from \((($now - ($v.stale.since // $now)) / 60) | floor) min ago"
+                            elif $v.usd then (if $v.usd.balance > 0 then null else "no money left" end)
                             elif ($windows | length) == 0 then "no usage window reported"
                             elif ($spent | length) > 0 then
                               "out of quota until \($spent | max_by(.reset_at // 0) | .reset_date // "its reset")"
@@ -159,7 +168,7 @@ tasks:
           exit "$AGENTS_QUOTA_FAILED"
 
   # Just the limits, from quota-load: for each account, the remaining share and the reset
-  # of each window it has, or the error its lookup gave. Exit 1 if any lookup failed.
+  # of each window it has, or its dollars, or the error its lookup gave. Exit 1 if any lookup failed.
   limit:
     desc: rate limits per agent account, as JSON (from quota, so cached for 5 minutes)
     before: [{task: quota-load}]
@@ -173,7 +182,8 @@ tasks:
                              + (if w.started == false then {started: false} else {} end) end;
             map({key: .account,
                  value: (if .error then {error: (.error.message // "lookup failed")}
-                         else {five_hour: lim(.five_hour), seven_day: lim(.seven_day)} | with_entries(select(.value != null))
+                         else ({five_hour: lim(.five_hour), seven_day: lim(.seven_day)} | with_entries(select(.value != null)))
+                              + (if .usd then {usd: .usd} else {} end)
                               + (if .stale then {stale_since: .stale.since} else {} end) end)})
             | from_entries'
           exit "$AGENTS_QUOTA_FAILED"
@@ -183,7 +193,9 @@ tasks:
   # given: `chore global:agents:next medium`) and its warning ("no warning" when there
   # is none). None usable: only a warning, saying which account is back first and
   # when, exit 3.
-  # Optional: `chore global:agents:next -- claude` (or codex) to one type.
+  # Optional: `chore global:agents:next -- claude` (or codex, opencode) to one type.
+  # An account that costs money (opencode) is only taken when asked for: by its type or
+  # with --override.
   # Optional: `chore global:agents:next --override claude-work` to skew the pick: that
   # account is always taken, whatever the scores or its quota say (see pick); with
   # --flexible, only while it has quota. The override is saved in
@@ -288,7 +300,7 @@ tasks:
             . as $every
             | ($pin.override // "") as $override
             | map(select($want == "" or .type == $want)) as $all
-            | ($all | map(select(.usable)) | first) as $fair
+            | ($all | map(select(.usable and (.type != "opencode" or $want == "opencode"))) | first) as $fair
             | ($every | map(select(.account == $override)) | first) as $named
             | (if $override == "" then null
                elif $named == null then "no such account"
@@ -303,7 +315,8 @@ tasks:
                                 + (if $use.warning == "no warning" then "" else "; \($use.warning)" end) end)}
                 + (if $override == "" then {} else {override: true} end)
               else ($all | map(select(.back_at != null)) | min_by(.back_at)) as $back
-                | {warning: (if $back then "every account is out of quota; \($back.account) is back: \($back.warning)"
+                | {warning: (if $all != [] and all($all[]; .type == "opencode" and .error == null) then "no money left"
+                             elif $back then "every account is out of quota; \($back.account) is back: \($back.warning)"
                              else "no account can be used: every lookup failed" end)}
               end'
 
@@ -332,8 +345,8 @@ tasks:
                   error("profile names must be nonempty")
                 elif (.value | type) != "object" or (.value | keys) != ["directory", "type"] then
                   error("\(.key): expected exactly type and directory")
-                elif .value.type != "claude" and .value.type != "codex" then
-                  error("\(.key): type must be claude or codex")
+                elif (.value.type | IN("claude", "codex", "opencode")) | not then
+                  error("\(.key): type must be claude, codex or opencode")
                 elif (.value.directory | type) != "string" then
                   error("\(.key): directory must be a path")
                 elif (.value.directory | startswith("~/")) then
@@ -414,6 +427,42 @@ tasks:
             failed=1
           fi
           jq -n --arg d "$DIR" --argjson u "$usage" '{config_dir: $d} + $u' || exit 1
+          exit "$failed"
+
+  # OpenCode keeps its logins in auth.json. Only OpenRouter can be asked what is left: the
+  # account's balance over all its keys, or this key's own limit when that is lower.
+  opencode-usage:
+    internal: true
+    args: [dir]
+    cache: 5m   # one answer per account; only one that worked is kept
+    cmds:
+      - silent: true
+        cmd: |-
+          set -u
+          failed=0
+          key=$(jq -r '.openrouter.key // empty' "$DIR/auth.json" 2>/dev/null)
+          if [ -z "$key" ]; then
+            usage=$(jq -n --arg d "$DIR" '{error: {message: "no OpenRouter login in \($d)/auth.json"}}')
+            failed=1
+          elif ! spent=$(printf 'Authorization: Bearer %s\n' "$key" |
+                         "$CHORE_EXE" global:agents:usage-fetch https://openrouter.ai/api/v1/key 2>/dev/null); then
+            usage=$spent
+            failed=1
+          elif ! credits=$(printf 'Authorization: Bearer %s\n' "$key" |
+                           "$CHORE_EXE" global:agents:usage-fetch https://openrouter.ai/api/v1/credits 2>/dev/null); then
+            usage=$credits
+            failed=1
+          elif ! usage=$(jq -n --argjson k "$spent" --argjson c "$credits" -e '
+            def cents: . * 100 | round / 100;
+            ($c.data.total_credits - $c.data.total_usage) as $left
+            | {usd: ({balance: ([$left, ($k.data.limit_remaining // $left)] | min | cents),
+                      today: $k.data.usage_daily, week: $k.data.usage_weekly}
+                     | map_values(if type == "number" then cents else . end)
+                     | with_entries(select(.value != null)))}' 2>/dev/null); then
+            usage='{"error":{"message":"invalid OpenRouter response"}}'
+            failed=1
+          fi
+          jq -n --arg d "$DIR" --argjson u "$usage" '{config_dir: $d, email: null} + $u' || exit 1
           exit "$failed"
 
   # GET JSON, or emit {error: {...}} and exit 1. Header lines arrive on stdin,
