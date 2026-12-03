@@ -1,0 +1,107 @@
+# The runner gate's live settings, from any directory:
+#   chore global:runnergate:settings                  the Ryzen's settings (or: settings vps)
+#   chore global:runnergate:set io_psi_limit 20       change one; sizes may be 512M or 2G
+#   chore global:runnergate:set margin_bytes 1G vps   change one on the VPS
+#   chore global:runnergate:reset                     undo every change (asks first)
+#   chore global:runnergate:changes                   what was changed, and when
+#   chore global:runnergate:rooms                     how many jobs fit now, and why
+#
+# The admin token is $RUNNER_GATE_TOKEN, else the file ~/.secrets/runner-gate-admin-token
+# (`chore global:runnergate:login` writes it). curl reads it from a pipe, never from its arguments.
+name: runnergate
+
+vars:
+  GATE: '{{default "https://runner-gate.antimatter-studios.com" .RUNNER_GATE_URL}}'
+
+tasks:
+  settings:
+    desc: 'show the live settings of homelab (the Ryzen) or vps'
+    silent: true
+    args: [cluster]
+    vars: {CLUSTER: homelab}
+    cmd: |-
+      "$CHORE_EXE" global:runnergate:call GET "/api/settings/$CLUSTER" | jq -r '
+        def mib: if . >= 1073741824 and . % 1073741824 == 0 then "\(. / 1073741824)G" elif . % 1048576 == 0 then "\(. / 1048576)M" else tostring end;
+        def show($n): if ($n | endswith("_bytes")) then mib else tostring end;
+        ["SETTING", "NOW", "DEFAULT", "CHANGED"], (.settings | to_entries[] | .key as $n |
+          [$n, (.value.value | show($n)), (.value.default | show($n)), (.value.set_at // "-")]) | @tsv' |
+        awk -F '\t' '{ printf "%-24s %-8s %-8s %s\n", $1, $2, $3, $4 }'
+
+  set:
+    desc: 'change one live setting, e.g. set io_psi_limit 20 (sizes: 512M, 2G; a third argument vps for the VPS)'
+    silent: true
+    args: [setting, value, cluster]
+    vars: {CLUSTER: homelab}
+    cmd: |-
+      case "$VALUE" in
+        *[!0-9.MGmg]* | '' | *[MGmg]?*) echo "The value must be a number, or a size such as 512M or 2G." >&2; exit 1 ;;
+      esac
+      number=$(printf '%s' "$VALUE" | awk '{ n = $0 + 0; if (/[Mm]$/) n *= 1048576; if (/[Gg]$/) n *= 1073741824; printf "%.15g", n }')
+      body=$(jq -nc --arg n "$SETTING" --argjson v "$number" '{($n): $v}') || exit 1
+      "$CHORE_EXE" global:runnergate:call PATCH "/api/settings/$CLUSTER" "$body" >/dev/null || exit 1
+      "$CHORE_EXE" global:runnergate:settings "$CLUSTER"
+
+  reset:
+    desc: 'undo every live change of homelab (or vps): back to the defaults from Pulumi'
+    silent: true
+    args: [cluster]
+    vars: {CLUSTER: homelab}
+    confirm: 'Undo every live change of {{.CLUSTER}}?'
+    cmd: |-
+      "$CHORE_EXE" global:runnergate:call DELETE "/api/settings/$CLUSTER" >/dev/null || exit 1
+      "$CHORE_EXE" global:runnergate:settings "$CLUSTER"
+
+  changes:
+    desc: 'the latest changes of homelab (or vps), oldest first'
+    silent: true
+    args: [cluster]
+    vars: {CLUSTER: homelab}
+    cmd: |-
+      "$CHORE_EXE" global:runnergate:call GET "/api/settings/$CLUSTER" | jq -r '
+        if (.changes | length) == 0 then "No changes." else (.changes | sort_by(.at)[] | . as $c |
+          "\(.at)  \(.action)  " + ([.after | to_entries[] | select($c.before[.key] != .value) |
+            "\(.key): \($c.before[.key]) -> \(.value)"] | join(", "))) end'
+
+  rooms:
+    desc: 'how many more jobs fit on each cluster now, and why'
+    silent: true
+    cmd: |-
+      "$CHORE_EXE" global:runnergate:call GET /rooms | jq -r '
+        .[] | "\(.scope): room for \(.room), \(.busy) running\(if .vetoed then ". Stopped: " + .vetoed else "" end)", "  \(.why)"'
+
+  login:
+    desc: 'save the admin token for these tasks (paste it when asked)'
+    silent: true
+    interactive: true
+    cmd: |-
+      umask 077
+      [ -t 0 ] && { printf 'Admin token: ' >&2; stty -echo; trap 'stty echo' EXIT; }
+      IFS= read -r token || true
+      [ -t 0 ] && { stty echo; echo >&2; }
+      [ -n "$token" ] || { echo "No token given." >&2; exit 1; }
+      RUNNER_GATE_TOKEN=$token "$CHORE_EXE" global:runnergate:call GET /api/settings/homelab >/dev/null || exit 1
+      mkdir -p "$HOME/.secrets"
+      printf '%s\n' "$token" >"$HOME/.secrets/runner-gate-admin-token"
+      chmod 600 "$HOME/.secrets/runner-gate-admin-token"
+      echo "Saved."
+
+  # One request: method, path and a JSON body. Prints the answer, or fails with the gate's own words.
+  call:
+    silent: true
+    args: [method, route, body]
+    vars: {BODY: ''}
+    preconditions:
+      - sh: command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1
+        msg: 'curl and jq are required.'
+      - sh: '[ -n "${RUNNER_GATE_TOKEN:-}" ] || [ -r "$HOME/.secrets/runner-gate-admin-token" ]'
+        msg: 'No token: run chore global:runnergate:login, or copy ~/.secrets/runner-gate-admin-token from the Ryzen.'
+    cmd: |-
+      token=${RUNNER_GATE_TOKEN:-$(cat "$HOME/.secrets/runner-gate-admin-token")}
+      out=$(mktemp) || exit 1
+      trap 'rm -f "$out"' EXIT
+      code=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --max-time 30 -X "$METHOD" -H @- \
+        -H 'Content-Type: application/json' ${BODY:+--data "$BODY"} -o "$out" -w '%{http_code}' "$GATE$ROUTE") || exit 1
+      case "$code" in
+        2??) cat "$out" ;;
+        *) printf 'The gate refused (%s): %s\n' "$code" "$(cat "$out")" >&2; exit 1 ;;
+      esac
